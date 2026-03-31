@@ -1,0 +1,467 @@
+import math
+import torch
+import torch.nn as nn
+from typing import List, Set, Dict, Optional
+from dataclasses import dataclass, field
+from collections import deque
+from enum import Enum
+import torch.distributed as dist
+import sys
+
+#还缺少外部参数处理流程
+#当前代码只对module进行的all-gather
+def z3_leaf_module(model: torch.nn.Module) -> bool:
+    return hasattr(model, '_z3_leaf') and model._z3_leaf
+
+class ZeroParamStatus(Enum):
+    AVAILABLE = "AVAILABLE"          # 参数完整可用 (all-gather 完成)
+    NOT_AVAILABLE = "NOT_AVAILABLE"  # 参数已被切分，只有 ds_tensor 片段
+    INFLIGHT = "INFLIGHT"           # all-gather 已发起，尚未完成
+
+def _aligned_size(numel: int, world_size: int) -> int:
+    """
+    确保总元素数能被 world_size 整除，不足则 padding 0
+    """
+    remainder = numel % world_size
+    padding = (world_size - remainder) if remainder else 0
+    return numel + padding
+
+def _partition_param(
+    param: nn.Parameter,
+    rank: int,
+    world_size: int
+):
+    """
+    按参数切片，每个rank只负责一个参数的部分元素
+    核心逻辑:
+      1. 计算 aligned_size = ds_numel + padding，使之能被 world_size 整除
+      2. partition_size = aligned_size // world_size
+      3. 当前 rank 取 [start, start + partition_size) 的切片
+      4. 释放原始 param.data，只保留 ds_tensor
+    """
+    if hasattr(param, "ds_status") and param.ds_status == ZeroParamStatus.NOT_AVAILABLE:
+        return  # 已切分
+
+    device = param.device
+    tensor_size = _aligned_size(param.ds_numel, world_size)
+    partition_size = tensor_size // world_size
+    param.ds_numel_aligned = tensor_size
+    param.ds_tensor_numel = partition_size
+
+    start = partition_size * rank
+    end = start + partition_size
+
+    one_dim = param.data.detach().contiguous().view(-1)
+    partitioned = torch.zeros(partition_size, dtype=param.dtype, device=device)
+
+    with torch.no_grad():
+        if start < param.ds_numel:
+            # 计算实际可拷贝的长度，防止 end 超出 ds_numel
+            copy_end = min(end, param.ds_numel)
+            copy_size = copy_end - start
+            
+            # 将原数据拷贝到分片中
+            partitioned.narrow(0, 0, copy_size).copy_(
+                one_dim.narrow(0, start, copy_size)
+            )
+
+    param.ds_tensor = partitioned 
+    param.ds_status = ZeroParamStatus.NOT_AVAILABLE
+
+    # 释放原始数据，只保留一个标量占位，节省内存,
+    param.data = torch.empty(0, dtype=param.dtype, device=device)
+
+def _iter_params_for_module(module: nn.Module,recurse=False):
+    """
+    """
+    # 直接参数 
+    for p in module.parameters(recurse=recurse):
+        if hasattr(p, 'ds_id'):
+            yield p
+
+
+class AllGatherCoalescedHandle:
+    """
+    持有 all-gather 的异步句柄和相关元数据。
+    wait() 方法完成同步并将 flat_tensor 重组回各个参数。
+    """
+
+    def __init__(
+        self,
+        allgather_handle,
+        params: List[nn.Parameter],
+        partitions: List[torch.Tensor],  # world_size 个 partition 视图
+        world_size: int,
+    ):
+        self.allgather_handle = allgather_handle
+        self.params = params
+        self.partitions = partitions
+        self.world_size = world_size
+        self.complete = False
+
+    def wait(self):
+        """
+        核心逻辑：
+          - 遍历每个参数
+          - 从每个 rank 的 partition 中，以 param_offset 为偏移，
+            narrow 出该参数在该 rank 中的分片
+          - torch.cat 拼接所有 rank 的分片 → 还原完整参数
+          - param_offset 在参数间累加
+        """
+        if self.complete:
+            return
+
+        self.allgather_handle.wait()#等待gather通信完成
+        param_offset = 0
+        #恢复完整的param元素
+        for param in self.params:
+            assert param.ds_status == ZeroParamStatus.INFLIGHT, \
+                f"expected param {param.ds_id} to be INFLIGHT, got {param.ds_status}"
+
+           
+            parts: List[torch.Tensor] = []
+            ds_tensor_numel = param.ds_tensor_numel
+            #该参数在所有rank里都有一部分，遍历所有的rank取出合并
+            for rank in range(self.world_size):
+                # param_start: 该 rank 负责的分片在原始参数中的起始位置
+                param_start = rank * ds_tensor_numel
+
+                if param_start < param.ds_numel:
+                    # 实际要拷贝的元素数 (最后一个 rank 可能不足 ds_tensor_numel)
+                    copy_numel = min(param.ds_numel - param_start, ds_tensor_numel)
+                    # 从该 rank 的 partition 视图中，以 param_offset 偏移，取 copy_numel 个元素
+                    part = self.partitions[rank].narrow(0, param_offset, copy_numel)
+                    parts.append(part)
+            
+            param.data = torch.cat(parts).view(param.ds_shape).to(param.ds_tensor.device)
+            param.ds_status = ZeroParamStatus.AVAILABLE
+
+            #param切片数偏移
+            param_offset += ds_tensor_numel
+
+        self.complete = True
+
+class PartitionedParameterCoordinator:
+    """
+    职责:
+      - fetch_sub_module: 在 submodule forward 前收集参数
+      - release_sub_module: 在 submodule forward 后释放参数
+      - prefetch: 预取下一个 submodule 的参数 (todo)
+    """
+
+    def __init__(
+        self,
+        rank: int,
+        world_size: int,
+        prefetch_bucket_sz: int = 50000000,
+        max_reuse_distance: int = 1000000000,
+        max_live_parameters: int = 1000000000,
+    ):
+        self.rank = rank
+        self.world_size = world_size
+        self.prefetch_bucket_sz = prefetch_bucket_sz
+        self.max_reuse_distance = max_reuse_distance
+        self.max_live_parameters = max_live_parameters
+
+
+    def all_gather_coalesced(
+        self,
+        params: List[nn.Parameter],
+        rank: int,
+        world_size: int,
+    ) -> AllGatherCoalescedHandle:
+        """
+        流程:
+        1. 按 ds_id 排序参数 (确保所有 rank 顺序一致) 
+        2. 计算 partition_sz = sum(每个参数的 ds_tensor_numel)
+        3. 分配 flat_tensor (大小 = partition_sz * world_size)
+        4. 将 flat_tensor 切成 world_size 个 partition 视图
+        5. 当前 rank 把自己的 ds_tensor 们 concat 到自己的 partition 槽
+        6. 发起 all_gather_into_tensor
+        7. 返回 handle，调用 wait() 后重组参数
+        """
+ 
+        # 标记所有参数为 INFLIGHT
+        for p in params:
+           
+            assert p.ds_status == ZeroParamStatus.NOT_AVAILABLE, \
+                f"param {p.ds_id} must be NOT_AVAILABLE, got {p.ds_status}"
+            p.ds_status = ZeroParamStatus.INFLIGHT
+
+        partition_sz = sum(p.ds_tensor_numel for p in params)
+
+        flat_tensor = torch.zeros(
+            partition_sz * world_size,
+            dtype=params[0].dtype,
+            device=params[0].ds_tensor.device
+        )
+
+        #建立partitions与flat_tensor的对应关系，
+        #通信后flat_tensor里被所有rank填充，当前rank的通过partitions即可取得所有gather后的数据
+        partitions: List[torch.Tensor] = []
+        for i in range(world_size):
+            partitions.append(flat_tensor.narrow(0, partition_sz * i, partition_sz))
+
+        # 当前 rank 将自己负责的所有参数分片 concat 到对应的 partition 槽
+        torch.cat(
+            [p.ds_tensor for p in params],
+            out=partitions[rank],
+        )
+        #句柄生命周期管理
+        handle = dist.allgather_into_tensor(flat_tensor, partitions[rank])
+
+        return AllGatherCoalescedHandle(
+            allgather_handle=handle,
+            params=params,
+            partitions=partitions,
+            world_size=world_size,
+        )
+
+
+    @torch.no_grad()
+    def fetch_sub_module(self, sub_module: nn.Module, forward: bool = True):
+        """
+        流程:
+          1. 收集当前 submodule 的所有参数
+          2. 过滤出 NOT_AVAILABLE 的参数
+          3. 发起 coalesced all-gather
+          4. 等待完成
+        """
+        is_leaf = z3_leaf_module(sub_module)
+        params_to_fetch = list(_iter_params_for_module(sub_module, is_leaf))
+        if not params_to_fetch:
+            return
+        params_need_gather = []
+       
+        for p in params_to_fetch:
+            if not hasattr(p, 'ds_id'):
+                continue
+            
+            if not p.ds_persist and p.ds_status == ZeroParamStatus.NOT_AVAILABLE:
+                params_need_gather.append(p)
+
+        if params_need_gather:
+
+           
+            handle = self.all_gather_coalesced(
+                params=params_need_gather,
+                rank=self.rank,
+                world_size=self.world_size,
+            )
+            #没有异步逻辑，通信发起，等待通信完成，
+            #思考异步管理流程（todo）
+            handle.wait()
+            # 这里要收集的param可能不只有当前这个sub_module的
+            for p in params_need_gather:
+                p.ds_active_sub_modules.add(id(sub_module))
+
+       
+    
+
+    def release_sub_module(self, sub_module: nn.Module, forward: bool = True):
+        """
+        forward 完成后，释放不再需要的参数 (重新 partition)。
+        """
+        is_leaf = z3_leaf_module(sub_module)
+        params = list(_iter_params_for_module(sub_module, is_leaf))
+        released = []
+        for p in params:
+            if p.ds_persist:
+                continue  # persistent 参数不释放
+            if p.ds_status == ZeroParamStatus.AVAILABLE:
+               
+                p.ds_active_sub_modules.discard(id(sub_module))
+                # 只有当没有其他 submodule 还需要该参数时，才释放
+                if not p.ds_active_sub_modules:
+                    _partition_param(p, self.rank, self.world_size)
+                    
+class DeepSpeedZeRo3():
+    #先只思考forward 过程中需要的参数，后面在添加梯度优化器分片需要的参数
+    #
+    def __init__(self,
+          model: nn.Module, 
+          param_persistence_threshold: int = 100000,
+          model_persistence_threshold: int = sys.maxsize,
+          module_granularity_threshold: int = 0,
+          prefetch_bucket_size: int = 50000000,
+          max_reuse_distance: int = 1000000000,
+          max_live_parameters: int = 1000000000,
+          zero_module_granularity_threshold: int = 0,
+          ):
+        
+
+        self.rank = dist.get_rank()
+        self.device = torch.device(f"cuda:{self.rank}")
+        self.world_size = dist.get_world_size()
+        self.model = model
+        self.param_persistence_threshold = param_persistence_threshold
+        self.model_persistence_threshold = model_persistence_threshold
+        self.module_granularity_threshold = module_granularity_threshold
+
+        self.forward_hooks: List = []
+        self.backward_hooks: List = []
+
+
+        #分片管理
+        #只在初始化时将模型转成zeor-3参数
+        self._zero_init_param()
+
+
+        #将边际碎树枝融合成大叶子
+        if zero_module_granularity_threshold > 0:
+            self.min_granularity_value = sys.maxsize
+            self.min_granularity_layer = None
+            self.granularity_info = set()
+            self.z3_leaf_layers = []
+            self._set_z3_leaf_modules_by_threshold(model, zero_module_granularity_threshold)
+
+        #参数收集、释放、预取
+        self.param_coordinator = PartitionedParameterCoordinator(
+        rank=self.rank,
+        world_size=self.world_size,
+        prefetch_bucket_sz=prefetch_bucket_size,
+        max_reuse_distance=max_reuse_distance,
+        max_live_parameters=max_live_parameters,
+
+        )
+        self._register_deepspeed_module(self.model)
+     
+
+    def _zero_init_param(self):        
+        ds_id_counter = 0
+        total_persist_budget = 0
+        for name, param in self.model.named_parameters():
+            #模型初始化init_on_device="meta" 或者
+            #在模型创建的 __init__ 环节通过 Context Manager 拦截
+            #逐个移动到gpu上切分
+            param.data = param.data.to(self.device)
+            param.ds_id = ds_id_counter
+            param.ds_status = ZeroParamStatus.AVAILABLE
+            param.ds_shape = param.data.shape
+            param.ds_numel = param.data.numel()
+            param.ds_persist = False
+            param.ds_active_sub_modules = set()
+            
+          
+            if param.numel() <= self.param_persistence_threshold:           
+                if total_persist_budget + param.numel() <= self.model_persistence_threshold:
+                    param.ds_persist = True
+                    total_persist_budget += param.numel()
+                   
+            # 对当前rank 执行参数切分
+            if not param.ds_persist:
+                _partition_param(param, self.rank, self.world_size)
+            ds_id_counter += 1
+
+    def _register_deepspeed_module(self, module, count=[0]):
+        my_count = count[0]
+        module.ds_id = my_count #统计修剪后的模型(树)的(小module已逻辑融合)节点树
+        #将新叶子节点下的所有参数（包括下层所有小的子模块）指向的叶子module都标记为当前这个module
+        if hasattr(module, '_z3_leaf') and module._z3_leaf:
+            for param in module.parameters():
+                param.ds_z3_leaf_module = module
+        else:
+            #如果当前module不是新叶子，递归找到该子树下的所有新叶子
+            for child in module.children():
+                count[0] = count[0] + 1
+                self._register_deepspeed_module(child, count=count)
+
+        @torch.compiler.disable
+        def _pre_forward_module_hook(module, *args):
+            self.pre_sub_module_forward_function(module)
+        
+        def _post_forward_module_hook(module, input, output):
+            self.post_sub_module_forward_function(module)
+        self.forward_hooks.append(module.register_forward_pre_hook(_pre_forward_module_hook))
+        self.forward_hooks.append(module.register_forward_hook(_post_forward_module_hook))
+       
+        
+    @torch.no_grad()
+    def pre_sub_module_forward_function(self, sub_module):
+        
+        self.param_coordinator.fetch_sub_module(sub_module, forward=True)
+
+    @torch.no_grad()
+    def post_sub_module_forward_function(self, sub_module):
+            
+        self.param_coordinator.release_sub_module(sub_module, forward=True)
+    
+
+
+    def _set_z3_leaf_modules_by_threshold(self, module, zero_module_granularity_threshold):
+
+        self._get_granularity_recursively(module)
+       
+        granularity_treshhold = max(zero_module_granularity_threshold, self.min_granularity_value * 1.05)
+
+        self._set_leaf_by_threshold_preorder(module, granularity_treshhold)
+        
+        
+    
+    def _get_granularity_recursively(self, module):
+        """This function is used to recursively obtain the granularity of each module."""
+
+        # avoid setting as leaf for particularly large models, even if the granularity is very small
+        # an oversized leaf module increases the number of live parameters, introducing memory overhead
+        Z3_MAX_LEAF_SIZE = 1e9
+
+        if not list(module.parameters()):
+            # skip Modules without parameters, such as GELU, etc.
+            module.ds_model_granularity = sys.maxsize
+            return 0, 0
+
+        num_layers = 0
+        num_params = 0
+        num_params += sum(p.ds_numel for p in module.parameters(recurse=False))
+        if not any(module.children()):
+            # torch leaf module
+            module.ds_model_granularity = sys.maxsize
+            return 1, num_params
+
+        for child in module.children():
+            layers_in_child, params_in_child = self._get_granularity_recursively(child)
+            num_layers += layers_in_child
+            num_params += params_in_child
+
+        if module.__class__.__name__ in torch.nn.modules.container.__all__:
+            # Do not set container modules like ModuleList as leaf modules
+            # as this will prevent hooks from being set on their children
+            # and they may do not invoke the forward method
+            module.ds_model_granularity = sys.maxsize
+            return num_layers, num_params
+
+        num_layers += 1
+        ds_model_granularity = (num_params // num_layers) if num_params <= Z3_MAX_LEAF_SIZE else sys.maxsize
+        module.ds_model_granularity = ds_model_granularity
+        # module.ds_model_num_layers = num_layers
+        # module.ds_model_num_params = num_params
+        if self.min_granularity_value > ds_model_granularity:
+            self.min_granularity_value = ds_model_granularity
+            self.min_granularity_layer = module.__class__.__name__
+        self.granularity_info.add(f"{module.__class__.__name__.ljust(30)}|{str(ds_model_granularity).rjust(20)}")
+
+        return num_layers, num_params
+
+    def _set_leaf_by_threshold_preorder(self, module, granularity_treshhold):
+        '''Set modules as leaf modules based on the threshold, prioritizing parent nodes.'''
+
+        num_params = sum(p.ds_numel for p in module.parameters())
+        if num_params == 0:
+            # skip Modules without parameters, such as GELU, etc.
+            return
+        if module.ds_model_granularity <= granularity_treshhold:
+            module._z3_leaf = True
+            self.z3_leaf_layers.append(module)
+            return
+
+        for sub_module in module.children():
+            self._set_leaf_by_threshold_preorder(sub_module, granularity_treshhold)
+
+
+    
+    
+    
+
+
+
+    
