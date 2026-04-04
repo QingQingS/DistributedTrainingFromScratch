@@ -63,8 +63,7 @@ class BucketDDP(nn.Module):
         def hook(*_):
             if param.grad is None:
                 return
-
-            
+       
             self.param_to_bucket[param].count -= 1
             if self.param_to_bucket[param].count == 0:
                 #传输这个桶里的参数梯度,首先要拿到这个桶里的所有梯度

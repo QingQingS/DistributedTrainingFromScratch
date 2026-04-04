@@ -14,6 +14,7 @@
 - [x] ZeRO Stage-2 梯度累积
 - [x] ZeRO Stage-3 Forward 同步版
 - [x] ZeRO Stage-3 Forward 预取优化
+- [x] ZeRO Stage-3 Forward 外部参数
 - [ ] ZeRO Stage-3 Backward（开发中）
 - [ ] 混合精度训练
 - [ ] FSDP
@@ -37,6 +38,8 @@ zero2_optimizer_accumulation.py  + 梯度累积
 zero3_forward_sync.py      参数+梯度+优化器全分片（同步）
         ↓
 zero3_forward_prefetch.py  + 参数预取优化
+        ↓
+zero3_forward_external.py  + 外部参数支持
 ```
 
 ## 项目结构
@@ -51,7 +54,8 @@ DistributedTrainingFromScratch/
 │   ├── zero2_optimizer_2bucket.py # ZeRO-2 双桶异步
 │   ├── zero2_optimizer_accumulation.py # ZeRO-2 梯度累积
 │   ├── zero3_forward_sync.py      # ZeRO-3 同步版
-│   └── zero3_forward_prefetch.py  # ZeRO-3 预取版
+│   ├── zero3_forward_prefetch.py  # ZeRO-3 预取版
+│   └── zero3_forward_external.py  # ZeRO-3 外部参数
 ├── requirements.txt
 ├── LICENSE
 └── README.md
@@ -207,6 +211,31 @@ micro_step 3:   backward → all_reduce → add → div → step → allgather
 | Next Use 距离 | 计算参数下次使用的 step_id |
 | Prefetch | 当前模块 forward 时预取后续参数 |
 | Reuse Distance | 参数复用距离内不释放 |
+
+---
+
+### 9. zero3_forward_external.py - ZeRO-3 外部参数
+
+处理跨模块共享的外部参数（如 tied embeddings），实现参数在模块间的动态注册与收集。
+
+```
+Forward 输出检测:
+  module.forward() → output 包含 zero_param
+        ↓
+  检查是否已注册到后续模块
+        ↓
+  否 → register_external_parameter(next_module, param)
+        ↓
+  gather_external_param() 确保参数可用
+```
+
+| 技术点 | 说明 |
+|--------|------|
+| 外部参数注册 | `register_external_parameter()` 将参数绑定到非原属模块 |
+| 模块调用栈 | `FWD_MODULE_STACK` 追踪 forward 嵌套层级 |
+| 输出参数检测 | `_post_forward_module_hook` 检测输出中的 zero_param |
+| 动态 Gather | `gather_external_param()` 按需收集外部参数 |
+| 参数遍历扩展 | `_iter_params_for_module` 同时遍历直接参数和外部参数 |
 
 ---
 
