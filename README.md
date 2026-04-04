@@ -72,7 +72,7 @@ DistributedTrainingFromScratch/
 ### 安装
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/DistributedTrainingFromScratch.git
+git clone https://github.com/QingQingS/DistributedTrainingFromScratch.git
 cd DistributedTrainingFromScratch
 pip install -r requirements.txt
 ```
