@@ -1,260 +1,263 @@
-# Distributed Training From Scratch
+# TinyDeepSpeed
 
-从零实现分布式并行训练框架，深入理解 DDP、ZeRO、FSDP等核心技术原理。
+从零实现分布式并行训练框架，深入理解 DDP、ZeRO、Megatron 的核心原理。
 
-> 本项目以学习和理解原理为目标，手动实现分布式训练的核心组件，逐步覆盖 DDP、ZeRO Stage 1/2/3 等技术。
+## 项目目标
 
-## 项目进度
+通过手写核心组件，深入理解大模型分布式训练的底层原理：
 
-- [x] AllReduce 通信基准测试
-- [x] DDP 计算通信重叠
-- [x] DDP 分桶优化
-- [x] ZeRO Stage-1（优化器状态分片）
-- [x] ZeRO Stage-2（梯度 + 优化器分片，双桶异步）
-- [x] ZeRO Stage-2 梯度累积
-- [x] ZeRO Stage-3 Forward 同步版
-- [x] ZeRO Stage-3 Forward 预取优化
-- [x] ZeRO Stage-3 Forward 外部参数
-- [ ] ZeRO Stage-3 Backward（开发中）
-- [ ] 混合精度训练
-- [ ] FSDP
-- [ ] 张量并行 TP / 序列并行 SP
-
-## 技术演进路线
-
-```
-allreduce_demo.py          基础通信原语
-        ↓
-ddp_overlap.py             计算通信重叠（单参数）
-        ↓
-ddp_bucket.py              分桶优化（减少通信次数）
-        ↓
-zero1_optimizer.py         优化器状态分片
-        ↓
-zero2_optimizer_2bucket.py 梯度+优化器分片 + 双桶异步
-        ↓
-zero2_optimizer_accumulation.py  + 梯度累积
-        ↓
-zero3_forward_sync.py      参数+梯度+优化器全分片（同步）
-        ↓
-zero3_forward_prefetch.py  + 参数预取优化
-        ↓
-zero3_forward_external.py  + 外部参数支持
-```
+- **DDP** (Distributed Data Parallel): 数据并行基础
+- **ZeRO** (Zero Redundancy Optimizer): 内存优化技术
+- **Megatron-style TP** (Tensor Parallelism): 张量并行
 
 ## 项目结构
 
 ```
-DistributedTrainingFromScratch/
-├── distributed/                    # 核心实现
-│   ├── allreduce_demo.py          # AllReduce 基准测试
-│   ├── ddp_overlap.py             # DDP 计算通信重叠
-│   ├── ddp_bucket.py              # DDP 分桶优化
-│   ├── zero1_optimizer.py         # ZeRO-1 优化器
-│   ├── zero2_optimizer_2bucket.py # ZeRO-2 双桶异步
-│   ├── zero2_optimizer_accumulation.py # ZeRO-2 梯度累积
-│   ├── zero3_forward_sync.py      # ZeRO-3 同步版
-│   ├── zero3_forward_prefetch.py  # ZeRO-3 预取版
-│   └── zero3_forward_external.py  # ZeRO-3 外部参数
-├── requirements.txt
-├── LICENSE
-└── README.md
+TinyDeepSpeed/
+├── zero/                              # ZeRO 优化器系列实现
+│   ├── allreduce_demo.py             # AllReduce 通信基准测试
+│   ├── ddp_overlap.py                # DDP 计算通信重叠
+│   ├── ddp_bucket.py                 # DDP 分桶优化
+│   ├── zero1_optimizer.py            # ZeRO-1: 优化器状态分片
+│   ├── zero2_optimizer_2bucket.py    # ZeRO-2: 双桶异步
+│   ├── zero2_optimizer_accumulation.py # ZeRO-2: 梯度累积
+│   ├── zero3_forward_sync.py         # ZeRO-3: Forward 同步版
+│   ├── zero3_forward_prefetch.py     # ZeRO-3: Forward 预取优化
+│   ├── zero3_forward_external.py     # ZeRO-3: 外部参数支持
+│   └── zero3_backward.py             # ZeRO-3: 完整实现 (Forward + Backward + Optimizer)
+│
+├── megatron/                          # Megatron 风格张量并行
+│   ├── common/
+│   │   ├── process_group.py          # TP 进程组管理
+│   │   └── utils.py                  # 工具函数
+│   ├── core/
+│   │   └── tensor_parallel.py        # TP 核心原语
+│   ├── model/
+│   │   ├── config.py                 # 模型配置
+│   │   ├── norms.py                  # RMSNorm
+│   │   ├── rope.py                   # Rotary Position Embedding
+│   │   ├── attention.py              # TP Multi-Head Attention
+│   │   ├── ffn.py                    # TP SwiGLU FFN
+│   │   └── transformer.py            # GPT Model
+│   ├── train.py                      # TP 训练脚本
+│   ├── train_ddp.py                  # DDP 基准训练
+│   ├── test_tp_verify.py             # TP 数值验证 (11 单元测试)
+│   └── test_transformer.py           # 集成验证 (6 集成测试)
+│
+└── docs/                              # 技术文档
+    ├── zero.md                       # ZeRO 技术详解
+    └── megatron.md                   # Megatron TP 详解
+```
+
+## 技术演进路线
+
+```
+基础通信 ──────────────────────────────────────────────────────────────────►
+
+allreduce_demo.py     基础 AllReduce 通信原语
+        │
+        ▼
+ddp_overlap.py        计算通信重叠 (单参数)
+        │
+        ▼
+ddp_bucket.py         分桶优化 (减少通信次数)
+        │
+        ▼
+zero1_optimizer.py    优化器状态分片 (1/N 优化器内存)
+        │
+        ▼
+zero2_optimizer.py    梯度 + 优化器分片 (双桶异步 + 梯度累积)
+        │
+        ▼
+zero3_forward_*.py    参数 + 梯度 + 优化器全分片 (同步 → 预取 → 外部参数)
+        │
+        ▼
+zero3_backward.py     完整 ZeRO-3 (Forward + Backward + Optimizer)
+
+张量并行 ──────────────────────────────────────────────────────────────────►
+
+tensor_parallel.py    TP 核心原语 (Column/Row Parallel Linear)
+        │
+        ▼
+attention.py + ffn.py TP Attention + TP SwiGLU FFN
+        │
+        ▼
+transformer.py        完整 GPT Model (RoPE + GQA + Weight Tying)
 ```
 
 ## 快速开始
 
 ### 环境要求
 
-- Python >= 3.8
-- PyTorch >= 2.0.0
-- CUDA（使用 NCCL 后端时需要）
+```bash
+Python >= 3.8
+PyTorch >= 2.0
+CUDA >= 11.0
+```
 
-### 安装
+### 运行 ZeRO 示例
 
 ```bash
-git clone https://github.com/QingQingS/DistributedTrainingFromScratch.git
-cd DistributedTrainingFromScratch
-pip install -r requirements.txt
+# ZeRO-3 完整训练循环测试
+torchrun --nproc_per_node=2 zero/zero3_backward.py
+
+# 运行单个测试
+torchrun --nproc_per_node=2 zero/zero3_backward.py backward   # 仅 backward
+torchrun --nproc_per_node=2 zero/zero3_backward.py training   # 训练循环
+torchrun --nproc_per_node=2 zero/zero3_backward.py grad_accum # 梯度累积
 ```
 
-### 运行示例
+### 运行 Megatron TP 示例
 
 ```bash
-# AllReduce 基准测试 (CPU/gloo)
-cd distributed
-python allreduce_demo.py --backend gloo --world_size 4
+# TP 数值验证测试 (11 个单元测试)
+torchrun --nproc_per_node=2 megatron/test_tp_verify.py
 
-# AllReduce 基准测试 (GPU/nccl)
-torchrun --nproc_per_node=4 allreduce_demo.py --backend nccl --world_size 4
+# TP 集成测试 (6 个集成测试)
+torchrun --nproc_per_node=2 megatron/test_transformer.py
+
+# TP 训练
+torchrun --nproc_per_node=2 megatron/train.py
 ```
 
----
+## 核心技术原理
 
-## 模块详解
+### ZeRO 内存优化
 
-### 1. allreduce_demo.py - AllReduce 通信基准测试
+| Stage | 分片内容 | 内存节省 |
+|-------|---------|---------|
+| ZeRO-1 | 优化器状态 | ~4x |
+| ZeRO-2 | 优化器状态 + 梯度 | ~8x |
+| ZeRO-3 | 优化器状态 + 梯度 + 参数 | ~N x (N = world_size) |
 
-AllReduce 通信原语的性能基准测试工具，支持 gloo 和 nccl 后端。
-
-| 技术点 | 说明 |
-|--------|------|
-| 分布式进程组初始化 | `dist.init_process_group()` 支持 gloo/nccl |
-| AllReduce 操作 | `dist.all_reduce(tensor, op=dist.ReduceOp.SUM)` |
-| 多进程启动 | gloo 用 `mp.spawn()`，nccl 配合 `torchrun` |
-| Warmup 预热 | 消除首次运行的冷启动影响 |
-| 同步屏障 | `dist.barrier()` 确保进程同步 |
-
----
-
-### 2. ddp_overlap.py - DDP 计算通信重叠
-
-每完成一个参数梯度计算就触发异步 AllReduce，实现计算与通信并行。
-
-| 技术点 | 说明 |
-|--------|------|
-| 梯度 Hook | `register_post_accumulate_grad_hook()` |
-| 异步 AllReduce | `dist.all_reduce(grad, async_op=True)` |
-| Handle 管理 | step() 前统一 `wait()` |
+**ZeRO-3 执行流程**:
 
 ```
-backward → 参数梯度完成 → hook触发 → 异步all_reduce
-                ↓
-        继续其他参数backward（计算通信并行）
+Forward:
+  pre_forward  → all_gather 参数
+  forward()    → 计算
+  post_forward → partition 参数 (释放内存)
+
+Backward:
+  pre_backward  → all_gather 参数
+  backward()    → 计算梯度
+  post_backward → reduce_scatter 梯度 + partition 参数
+
+Optimizer:
+  step() → 使用梯度分片更新 FP32 master weights → 写回 ds_tensor
 ```
 
----
+### Megatron 张量并行
 
-### 3. ddp_bucket.py - DDP 分桶优化
-
-引入分桶机制减少通信次数，使用共享 buffer 实现零拷贝。
-
-| 技术点 | 说明 |
-|--------|------|
-| Bucket 分桶 | 按参数大小分桶（默认 25MB） |
-| 共享 Buffer | 参数梯度指向 buffer 对应位置 |
-| 逆序分桶 | 按反向传播顺序，确保桶内梯度同时就绪 |
-| ReduceOp.AVG | 直接平均，避免后续除法 |
-
----
-
-### 4. zero1_optimizer.py - ZeRO-1 优化器状态分片
-
-每个 rank 只维护 1/N 优化器状态，通过 all_gather 同步参数。
+**通信模式 (每 Transformer 层)**:
 
 ```
-原始参数: [param1][param2][param3][padding]
-              ↓ flatten + partition
-Rank0:    [===========]
-Rank1:                 [===========]
+Input h (replicated)
+    │
+    ├── Q/K/V_proj ── ColumnParallel ──→ Q/K/V_local
+    │                    (no comm)
+    │
+    Attention (local, no comm)
+    │
+    O_proj ── RowParallel ── all-reduce #1 ──→ h'
+    │
+    + residual → RMSNorm
+    │
+    ├── gate_proj ── ColumnParallel ──→ SiLU ──┐
+    └── up_proj ── ColumnParallel ──────────────×  (SwiGLU)
+                                               │
+                               down_proj ── RowParallel
+                               all-reduce #2 ──→ h''
 ```
 
-| 技术点 | 说明 |
-|--------|------|
-| 参数 Flatten | 展平为一维连续内存 |
-| Padding 对齐 | 补零使元素数被 world_size 整除 |
-| 分桶 AllGather | 分批传输避免 OOM |
+**核心原语**:
 
----
+| 原语 | 前向通信 | 后向通信 |
+|------|---------|---------|
+| ColumnParallelLinear | 无 | all-reduce (输入梯度) |
+| RowParallelLinear | all-reduce (输出) | 无 |
+| VocabParallelEmbedding | all-reduce | 无 |
+| VocabParallelCrossEntropy | all-reduce (MAX + SUM) | 无 |
 
-### 5. zero2_optimizer_2bucket.py - ZeRO-2 双桶异步
+## 测试验证
 
-梯度 + 优化器状态分片，双桶实现 backward 与通信流水线并行。
+### ZeRO-3 测试
 
-```
-          ┌────────────────────────────────┐
-          │       BucketManager           │
-          │  buffer[0]     buffer[1]      │
-          │     ↑              ↑          │
-          │  active_idx 交替切换          │
-          └────────────────────────────────┘
-```
+- Forward/Backward 参数收集与释放
+- 梯度 reduce-scatter 正确性
+- 多步训练收敛验证
+- 梯度累积功能
 
-| 技术点 | 说明 |
-|--------|------|
-| 双桶 Buffer | 一个写入时另一个通信 |
-| In-place 梯度 | 写入 buffer 后原 grad 置 None |
-| 异步 + Scatter | all_reduce 完成后写回 grad_buffer |
+### Megatron TP 测试 (17/17 通过)
 
----
+**单元测试 (11 个)**:
 
-### 6. zero2_optimizer_accumulation.py - ZeRO-2 梯度累积
+| 测试项 | 前向最大差 | 后向最大差 |
+|--------|-----------|-----------|
+| VocabParallelEmbedding | 0.00e+00 | 0.00e+00 |
+| ColumnParallelLinear | 0.00e+00 | 2.38e-06 |
+| RowParallelLinear | 7.63e-06 | 0.00e+00 |
+| Column→Row Pipeline | 3.05e-05 | 2.29e-05 |
+| LMHead (tied weights) | 0.00e+00 | 3.81e-06 |
+| VocabParallelCrossEntropy | 4.77e-07 | 1.49e-08 |
+| 端到端管道 | 1.18e-07 | 3.81e-06 |
 
-多个 micro_step 累积后再更新参数。
+**集成测试 (6 个)**:
 
-```
-micro_step 1-2: backward → all_reduce → add到buffer → return
-micro_step 3:   backward → all_reduce → add → div → step → allgather
-```
+| 测试项 | 关键指标 |
+|--------|---------|
+| 单层 Forward | logits max_diff = 1.53e-05 |
+| 完整模型 Loss | loss max_diff = 3.81e-06 |
+| Backward 梯度一致性 | 所有层梯度 < 4e-08 |
+| 完整训练步 | loss 7.03 → 6.65 |
+| GQA 模式 | loss max_diff = 3.81e-06 |
+| 多步收敛 | loss 7.06 → 4.52 (↓36%) |
 
----
+## 代码统计
 
-### 7. zero3_forward_sync.py - ZeRO-3 同步版
+| 模块 | 行数 | 文件数 |
+|------|------|--------|
+| ZeRO | ~3,500 | 10 |
+| Megatron | ~3,000 | 12 |
+| 文档 | ~500 | 2 |
+| **总计** | **~7,000** | 24 |
 
-参数 + 梯度 + 优化器全分片，forward 时动态 all_gather。
+## 已实现功能
 
-| 技术点 | 说明 |
-|--------|------|
-| 参数状态 | AVAILABLE / NOT_AVAILABLE / INFLIGHT |
-| 动态收集 | forward 前 all_gather，forward 后释放 |
-| Persistent 参数 | 小参数不分片，避免频繁通信 |
-| 模块粒度融合 | 小模块合并为一个调度单元 |
+- [x] AllReduce 通信基准测试
+- [x] DDP 计算通信重叠
+- [x] DDP 分桶优化
+- [x] ZeRO-1 (优化器状态分片)
+- [x] ZeRO-2 (梯度 + 优化器分片 + 双桶异步)
+- [x] ZeRO-2 梯度累积
+- [x] ZeRO-3 Forward (同步 → 预取 → 外部参数)
+- [x] ZeRO-3 Backward + Optimizer
+- [x] Megatron TP 核心原语
+- [x] TP Multi-Head Attention (MHA + GQA)
+- [x] TP SwiGLU FFN
+- [x] Rotary Position Embedding (RoPE)
+- [x] RMSNorm
+- [x] Weight Tying (shared embeddings)
+- [x] 分布式交叉熵 (无全 logit 物化)
+- [x] 17 个数值验证测试
 
----
+## 待实现
 
-### 8. zero3_forward_prefetch.py - ZeRO-3 预取优化
-
-通过 trace 记录和 next_use 距离预测实现参数预取。
-
-| 技术点 | 说明 |
-|--------|------|
-| Trace 记录 | 首次 forward 记录执行顺序 |
-| Next Use 距离 | 计算参数下次使用的 step_id |
-| Prefetch | 当前模块 forward 时预取后续参数 |
-| Reuse Distance | 参数复用距离内不释放 |
-
----
-
-### 9. zero3_forward_external.py - ZeRO-3 外部参数
-
-处理跨模块共享的外部参数（如 tied embeddings），实现参数在模块间的动态注册与收集。
-
-```
-Forward 输出检测:
-  module.forward() → output 包含 zero_param
-        ↓
-  检查是否已注册到后续模块
-        ↓
-  否 → register_external_parameter(next_module, param)
-        ↓
-  gather_external_param() 确保参数可用
-```
-
-| 技术点 | 说明 |
-|--------|------|
-| 外部参数注册 | `register_external_parameter()` 将参数绑定到非原属模块 |
-| 模块调用栈 | `FWD_MODULE_STACK` 追踪 forward 嵌套层级 |
-| 输出参数检测 | `_post_forward_module_hook` 检测输出中的 zero_param |
-| 动态 Gather | `gather_external_param()` 按需收集外部参数 |
-| 参数遍历扩展 | `_iter_params_for_module` 同时遍历直接参数和外部参数 |
-
----
-
-## 待完善功能
-
-| 功能 | 状态 |
-|------|------|
-| 混合精度训练（FP16/BF16） | 待实现 |
-| Backward 阶段参数预取 | 待实现 |
-| ZeRO-3 完整版（含梯度/优化器） | 待实现 |
-| Graph-aware 调度 | 待实现 |
-| 单元测试 | 待实现 |
+- [ ] FSDP (Fully Sharded Data Parallel)
+- [ ] 序列并行 (Sequence Parallelism)
+- [ ] 流水线并行 (Pipeline Parallelism)
+- [ ] TP + DP + PP 混合并行
+- [ ] 混合精度训练 (AMP)
+- [ ] Activation Checkpointing
 
 ## 参考资料
 
 - [ZeRO: Memory Optimizations Toward Training Trillion Parameter Models](https://arxiv.org/abs/1910.02054)
-- [PyTorch Distributed Overview](https://pytorch.org/tutorials/beginner/dist_overview.html)
-- [DeepSpeed ZeRO](https://www.deepspeed.ai/tutorials/zero/)
+- [Megatron-LM: Training Multi-Billion Parameter Language Models Using Model Parallelism](https://arxiv.org/abs/1909.08053)
+- [DeepSpeed](https://github.com/microsoft/DeepSpeed)
+- [Megatron-LM](https://github.com/NVIDIA/Megatron-LM)
+- [PyTorch FSDP](https://pytorch.org/docs/stable/fsdp.html)
 
 ## License
 
-MIT License
+MIT
